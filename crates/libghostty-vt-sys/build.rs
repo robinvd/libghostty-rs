@@ -66,6 +66,7 @@ fn build_vendored() {
     build
         .arg("build")
         .arg("-Demit-lib-vt")
+        .arg("-Demit-xcframework=false")
         .arg("--prefix")
         .arg(&install_prefix)
         .current_dir(&ghostty_dir);

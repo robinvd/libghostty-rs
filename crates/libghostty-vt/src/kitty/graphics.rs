@@ -851,14 +851,28 @@ pub trait DecodePng: 'static {
 /// A PNG decoder for [`set_png_decoder`] using the [`png`] crate.
 ///
 /// ```rust
-/// use ghostty::kitty::graphics;
+/// use libghostty_vt::kitty::graphics::{self, RustPngDecoder};
 ///
-/// graphics::set_png_decoder(RustPngDecoder::new());
+/// graphics::set_png_decoder(Some(Box::new(RustPngDecoder::new()))).unwrap();
 /// ```
 #[cfg(all(feature = "kitty-graphics", feature = "png"))]
 #[derive(Clone, Debug)]
 pub struct RustPngDecoder {
     buf: Vec<u8>,
+}
+#[cfg(all(feature = "kitty-graphics", feature = "png"))]
+impl RustPngDecoder {
+    /// Create a PNG decoder backed by the `png` crate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+}
+#[cfg(all(feature = "kitty-graphics", feature = "png"))]
+impl Default for RustPngDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 #[cfg(all(feature = "kitty-graphics", feature = "png"))]
 impl DecodePng for RustPngDecoder {
