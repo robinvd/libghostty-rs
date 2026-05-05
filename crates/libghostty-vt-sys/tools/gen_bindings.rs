@@ -107,6 +107,7 @@ const PREFIXES: &[(&str, &str)] = &[
     ("GhosttyFocusEvent", "GHOSTTY_FOCUS"),
     ("GhosttyResult", "GHOSTTY_"),
     ("GhosttyKittyGraphicsImageData", "GHOSTTY_KITTY_IMAGE_DATA"),
+    ("GhosttyProgressReportState", "GHOSTTY_PROGRESS_STATE"),
 ];
 
 #[derive(Debug)]

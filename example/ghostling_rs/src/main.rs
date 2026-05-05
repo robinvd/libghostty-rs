@@ -176,14 +176,13 @@ async fn main() -> Result<()> {
     let mut input = Input::new()?;
 
     println!(
-        "ghostling-rs | simd: {}, optimize: {:?}, link: {:?}",
+        "ghostling-rs | simd: {}, optimize: {:?}",
         if build_info::supports_simd()? {
             "enabled"
         } else {
             "disabled"
         },
         build_info::optimize_mode()?,
-        build_info::link_mode(),
     );
     println!("Initialized terminal with size {cols}x{rows}");
 
@@ -484,15 +483,20 @@ impl<'alloc> Renderer<'alloc> {
                 continue;
             };
 
-            let info = placement.placement_render_info(&image, terminal)?;
+            let pixel_size = placement.pixel_size(&image, terminal)?;
+            let grid_size = placement.grid_size(&image, terminal)?;
+            let viewport_pos = placement.viewport_pos(&image, terminal)?;
+            let source_rect = placement.source_rect(&image)?;
 
             // Skip images that aren't visible in our viewport,
             // or have zero width/height in either pixel or grid coordinates
-            if !info.viewport_visible
-                || info.pixel_width == 0
-                || info.pixel_height == 0
-                || info.grid_cols == 0
-                || info.grid_rows == 0
+            let Some(pos) = viewport_pos else {
+                continue;
+            };
+            if pixel_size.width == 0
+                || pixel_size.height == 0
+                || grid_size.cols == 0
+                || grid_size.rows == 0
             {
                 continue;
             }
@@ -512,8 +516,8 @@ impl<'alloc> Renderer<'alloc> {
 
             // Compute grid cell count for rendered size.
             let dest_size = vec2(
-                info.grid_cols as f32 * dims.cell_width,
-                info.grid_rows as f32 * dims.cell_height,
+                grid_size.cols as f32 * dims.cell_width,
+                grid_size.rows as f32 * dims.cell_height,
             );
 
             // Read the sub-cell pixel offsets
@@ -524,16 +528,16 @@ impl<'alloc> Renderer<'alloc> {
 
             draw_texture_ex(
                 &tex,
-                PADDING + info.viewport_col as f32 * dims.cell_width + x_offset as f32,
-                PADDING + info.viewport_row as f32 * dims.cell_height + y_offset as f32,
+                PADDING + pos.col as f32 * dims.cell_width + x_offset as f32,
+                PADDING + pos.row as f32 * dims.cell_height + y_offset as f32,
                 WHITE,
                 DrawTextureParams {
                     dest_size: Some(dest_size),
                     source: Some(Rect {
-                        x: info.source_x as f32,
-                        y: info.source_y as f32,
-                        w: info.source_width as f32,
-                        h: info.source_height as f32,
+                        x: source_rect.x as f32,
+                        y: source_rect.y as f32,
+                        w: source_rect.width as f32,
+                        h: source_rect.height as f32,
                     }),
                     ..Default::default()
                 },
