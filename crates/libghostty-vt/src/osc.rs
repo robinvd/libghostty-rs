@@ -1,6 +1,6 @@
 //! Handling OSC (Operating System Command) escape sequences.
 
-use std::{marker::PhantomData, mem::MaybeUninit};
+use std::{ffi::c_char, marker::PhantomData, mem::MaybeUninit};
 
 use crate::{
     alloc::{Allocator, Object},
@@ -101,6 +101,62 @@ pub struct Command<'p, 'alloc> {
     _parser: PhantomData<&'p Parser<'alloc>>,
 }
 
+/// ConEmu progress report state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressReportState {
+    /// Remove the progress indicator.
+    Remove,
+    /// Set the progress indicator.
+    Set,
+    /// Error state.
+    Error,
+    /// Indeterminate state.
+    Indeterminate,
+    /// Pause state.
+    Pause,
+}
+
+impl ProgressReportState {
+    /// Convert from the raw FFI progress report state value.
+    pub fn from_raw(raw: ffi::ProgressReportState::Type) -> Option<Self> {
+        Some(match raw {
+            ffi::ProgressReportState::REMOVE => Self::Remove,
+            ffi::ProgressReportState::SET => Self::Set,
+            ffi::ProgressReportState::ERROR => Self::Error,
+            ffi::ProgressReportState::INDETERMINATE => Self::Indeterminate,
+            ffi::ProgressReportState::PAUSE => Self::Pause,
+            _ => return None,
+        })
+    }
+}
+
+/// A ConEmu progress report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressReport {
+    /// The progress state.
+    pub state: ProgressReportState,
+    /// Progress percentage (0–100), or `None` if absent.
+    pub progress: Option<u8>,
+}
+
+impl ProgressReport {
+    /// Convert from the raw FFI progress report value.
+    ///
+    /// Returns `None` if the state is unrecognized or the progress value is
+    /// outside the documented range (-1 or 0–100).
+    pub fn from_raw(raw: ffi::ProgressReport) -> Option<Self> {
+        let progress = match raw.progress {
+            -1 => None,
+            0..=100 => Some(raw.progress as u8),
+            _ => return None,
+        };
+        Some(Self {
+            state: ProgressReportState::from_raw(raw.state)?,
+            progress,
+        })
+    }
+}
+
 impl<'p> Command<'p, '_> {
     /// Get the type of an OSC command.
     ///
@@ -118,7 +174,7 @@ impl<'p> Command<'p, '_> {
         let raw_type = unsafe { ffi::ghostty_osc_command_type(self.inner.as_raw()) };
         Some(match raw_type {
             Type::CHANGE_WINDOW_TITLE => CommandType::ChangeWindowTitle {
-                title: self.get(Data::CHANGE_WINDOW_TITLE_STR)?,
+                title: self.get_str(Data::CHANGE_WINDOW_TITLE_STR)?,
             },
             Type::CHANGE_WINDOW_ICON => CommandType::ChangeWindowIcon,
             Type::SEMANTIC_PROMPT => CommandType::SemanticPrompt,
@@ -127,13 +183,23 @@ impl<'p> Command<'p, '_> {
             Type::MOUSE_SHAPE => CommandType::MouseShape,
             Type::COLOR_OPERATION => CommandType::ColorOperation,
             Type::KITTY_COLOR_PROTOCOL => CommandType::KittyColorProtocol,
-            Type::SHOW_DESKTOP_NOTIFICATION => CommandType::ShowDesktopNotification,
+            Type::SHOW_DESKTOP_NOTIFICATION => CommandType::ShowDesktopNotification {
+                title: self.get_str(Data::SHOW_DESKTOP_NOTIFICATION_TITLE)?,
+                body: self.get_str(Data::SHOW_DESKTOP_NOTIFICATION_BODY)?,
+            },
             Type::HYPERLINK_START => CommandType::HyperlinkStart,
             Type::HYPERLINK_END => CommandType::HyperlinkEnd,
             Type::CONEMU_SLEEP => CommandType::ConemuSleep,
             Type::CONEMU_SHOW_MESSAGE_BOX => CommandType::ConemuShowMessageBox,
             Type::CONEMU_CHANGE_TAB_TITLE => CommandType::ConemuChangeTabTitle,
-            Type::CONEMU_PROGRESS_REPORT => CommandType::ConemuProgressReport,
+            Type::CONEMU_PROGRESS_REPORT => {
+                let raw: ffi::ProgressReport = self.get(Data::CONEMU_PROGRESS_REPORT)?;
+                let report = ProgressReport::from_raw(raw)?;
+                CommandType::ConemuProgressReport {
+                    state: report.state,
+                    progress: report.progress,
+                }
+            }
             Type::CONEMU_WAIT_INPUT => CommandType::ConemuWaitInput,
             Type::CONEMU_GUIMACRO => CommandType::ConemuGuiMacro,
             Type::CONEMU_RUN_PROCESS => CommandType::ConemuRunProcess,
@@ -161,6 +227,22 @@ impl<'p> Command<'p, '_> {
             None
         }
     }
+
+    fn get_str(&self, tag: ffi::OscCommandData::Type) -> Option<&'p str> {
+        let mut ptr = MaybeUninit::<*const c_char>::zeroed();
+        let result = unsafe {
+            ffi::ghostty_osc_command_data(self.inner.as_raw(), tag, ptr.as_mut_ptr().cast())
+        };
+        if !result {
+            return None;
+        }
+        let ptr = unsafe { ptr.assume_init() };
+        if ptr.is_null() {
+            return None;
+        }
+        let c_str = unsafe { std::ffi::CStr::from_ptr(ptr) };
+        c_str.to_str().ok()
+    }
 }
 
 /// Type of an OSC command.
@@ -181,13 +263,23 @@ pub enum CommandType<'p> {
     MouseShape,
     ColorOperation,
     KittyColorProtocol,
-    ShowDesktopNotification,
+    ShowDesktopNotification {
+        /// Notification title.
+        title: &'p str,
+        /// Notification body.
+        body: &'p str,
+    },
     HyperlinkStart,
     HyperlinkEnd,
     ConemuSleep,
     ConemuShowMessageBox,
     ConemuChangeTabTitle,
-    ConemuProgressReport,
+    ConemuProgressReport {
+        /// Progress state.
+        state: ProgressReportState,
+        /// Progress percentage (0–100), or `None` if absent.
+        progress: Option<u8>,
+    },
     ConemuWaitInput,
     ConemuGuiMacro,
     ConemuRunProcess,
@@ -195,4 +287,117 @@ pub enum CommandType<'p> {
     ConemuXtermEmulation,
     ConemuComment,
     KittyTextSizing,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc_9_notification() {
+        let mut parser = Parser::new().expect("parser should initialize");
+        for byte in b"9;hello world" {
+            parser.next_byte(*byte);
+        }
+        let cmd = parser.end(0x07).command_type();
+        assert!(
+            matches!(
+                cmd,
+                CommandType::ShowDesktopNotification {
+                    title: "",
+                    body: "hello world",
+                }
+            ),
+            "got {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn osc_9_notification_empty_title() {
+        let mut parser = Parser::new().expect("parser should initialize");
+        for byte in b"9;" {
+            parser.next_byte(*byte);
+        }
+        let cmd = parser.end(0x07).command_type();
+        assert!(
+            matches!(
+                cmd,
+                CommandType::ShowDesktopNotification {
+                    title: "",
+                    body: "",
+                }
+            ),
+            "got {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn osc_777_notification() {
+        let mut parser = Parser::new().expect("parser should initialize");
+        for byte in b"777;notify;title;body" {
+            parser.next_byte(*byte);
+        }
+        let cmd = parser.end(0x07).command_type();
+        assert!(
+            matches!(
+                cmd,
+                CommandType::ShowDesktopNotification {
+                    title: "title",
+                    body: "body",
+                }
+            ),
+            "got {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn osc_9_progress_set_with_value() {
+        let mut parser = Parser::new().expect("parser should initialize");
+        for byte in b"9;4;1;50" {
+            parser.next_byte(*byte);
+        }
+        let cmd = parser.end(0x07).command_type();
+        assert!(
+            matches!(
+                cmd,
+                CommandType::ConemuProgressReport {
+                    state: ProgressReportState::Set,
+                    progress: Some(50),
+                }
+            ),
+            "got {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn osc_9_progress_remove_no_value() {
+        let mut parser = Parser::new().expect("parser should initialize");
+        for byte in b"9;4;0" {
+            parser.next_byte(*byte);
+        }
+        let cmd = parser.end(0x07).command_type();
+        assert!(
+            matches!(
+                cmd,
+                CommandType::ConemuProgressReport {
+                    state: ProgressReportState::Remove,
+                    progress: None,
+                }
+            ),
+            "got {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn osc_9_notification_invalid_utf8() {
+        let mut parser = Parser::new().expect("parser should initialize");
+        for byte in [b'9', b';', 0xff, 0xfe] {
+            parser.next_byte(byte);
+        }
+        let cmd = parser.end(0x07).command_type();
+        assert!(
+            matches!(cmd, CommandType::Invalid),
+            "expected Invalid for invalid UTF-8, got {cmd:?}"
+        );
+    }
 }

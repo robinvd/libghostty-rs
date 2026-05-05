@@ -201,8 +201,45 @@ use crate::{
     screen::Selection,
 };
 
-#[doc(inline)]
-pub use ffi::KittyGraphicsPlacementRenderInfo as PlacementRenderInfo;
+/// Combined rendering geometry for a Kitty graphics placement.
+///
+/// Assembles the results of [`PlacementIteration::pixel_size`],
+/// [`PlacementIteration::grid_size`], [`PlacementIteration::viewport_pos`],
+/// and [`PlacementIteration::source_rect`] into a single struct for
+/// convenience.
+///
+/// This is a compatibility shim: upstream removed the combined C function
+/// in favor of individual getters. This Rust struct calls those getters and
+/// packs the results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlacementRenderInfo {
+    /// Size of this struct in bytes. Kept for source compatibility with
+    /// the old FFI sized struct; it is initialized to `sizeof(Self)` but
+    /// otherwise unused.
+    pub size: usize,
+    /// Rendered width in pixels.
+    pub pixel_width: u32,
+    /// Rendered height in pixels.
+    pub pixel_height: u32,
+    /// Number of grid columns the placement occupies.
+    pub grid_cols: u32,
+    /// Number of grid rows the placement occupies.
+    pub grid_rows: u32,
+    /// Viewport-relative column (may be negative for partially visible placements).
+    pub viewport_col: i32,
+    /// Viewport-relative row (may be negative for partially visible placements).
+    pub viewport_row: i32,
+    /// `false` when the placement is fully off-screen or virtual.
+    pub viewport_visible: bool,
+    /// Resolved source rectangle x origin in pixels.
+    pub source_x: u32,
+    /// Resolved source rectangle y origin in pixels.
+    pub source_y: u32,
+    /// Resolved source rectangle width in pixels.
+    pub source_width: u32,
+    /// Resolved source rectangle height in pixels.
+    pub source_height: u32,
+}
 
 /// Opaque reference to a Kitty graphics image storage.
 ///
@@ -298,16 +335,6 @@ impl Terminal<'_, '_> {
     /// Has no effect when Kitty graphics are disabled at build time.
     pub fn set_kitty_image_from_shared_mem_allowed(&mut self, allowed: bool) -> Result<&mut Self> {
         self.set(ffi::TerminalOption::KITTY_IMAGE_MEDIUM_SHARED_MEM, &allowed)?;
-        Ok(self)
-    }
-
-    /// Set the maximum bytes the APC handler will buffer for Kitty graphics
-    /// protocol data.
-    ///
-    /// This prevents malicious input from causing unbounded memory allocation.
-    /// A `None` value removes all overrides, reverting to the built-in defaults.
-    pub fn set_apc_max_bytes_kitty(&mut self, max: Option<usize>) -> Result<&mut Self> {
-        self.set_optional(ffi::TerminalOption::APC_MAX_BYTES_KITTY, max.as_ref())?;
         Ok(self)
     }
 }
@@ -608,22 +635,39 @@ impl<'t, 'alloc> PlacementIteration<'t, 'alloc> {
     /// When `viewport_visible` is false, the placement is fully off-screen
     /// or is a virtual placement; `viewport_col` and `viewport_row` may
     /// contain meaningless values in that case.
+    ///
+    /// This is a compatibility shim that calls the individual C getters.
+    /// Upstream removed the combined `ghostty_kitty_graphics_placement_render_info`
+    /// function; this method provides the same ergonomic Rust API.
     pub fn placement_render_info(
         &self,
         image: &Image<'t>,
         terminal: &'t Terminal<'_, '_>,
     ) -> Result<PlacementRenderInfo> {
-        let mut info = ffi::sized!(PlacementRenderInfo);
-        let result = unsafe {
-            ffi::ghostty_kitty_graphics_placement_render_info(
-                self.0.inner.as_raw(),
-                image.inner.as_raw(),
-                terminal.inner.as_raw(),
-                &raw mut info,
-            )
+        let pixel_size = self.pixel_size(image, terminal)?;
+        let grid_size = self.grid_size(image, terminal)?;
+        let viewport_pos = self.viewport_pos(image, terminal)?;
+        let source_rect = self.source_rect(image)?;
+
+        let (viewport_col, viewport_row, viewport_visible) = match viewport_pos {
+            Some(pos) => (pos.col, pos.row, true),
+            None => (0, 0, false),
         };
-        from_result(result)?;
-        Ok(info)
+
+        Ok(PlacementRenderInfo {
+            size: std::mem::size_of::<PlacementRenderInfo>(),
+            pixel_width: pixel_size.width,
+            pixel_height: pixel_size.height,
+            grid_cols: grid_size.cols,
+            grid_rows: grid_size.rows,
+            viewport_col,
+            viewport_row,
+            viewport_visible,
+            source_x: source_rect.x,
+            source_y: source_rect.y,
+            source_width: source_rect.width,
+            source_height: source_rect.height,
+        })
     }
 
     /// The image ID this placement belongs to.
@@ -766,7 +810,7 @@ pub enum Compression {
     ZlibDeflate = ffi::KittyImageCompression::ZLIB_DEFLATE,
 }
 
-// Unlike other sys functions (e.g. `log::set_logger`), the decoder
+// Unlike other sys functions, the decoder
 // callback will only ever be called on
 thread_local! {
     static DECODE_PNG: RefCell<Option<Box<dyn DecodePng>>> = RefCell::new(None);
@@ -851,14 +895,28 @@ pub trait DecodePng: 'static {
 /// A PNG decoder for [`set_png_decoder`] using the [`png`] crate.
 ///
 /// ```rust
-/// use ghostty::kitty::graphics;
+/// use libghostty_vt::kitty::graphics::{self, RustPngDecoder};
 ///
-/// graphics::set_png_decoder(RustPngDecoder::new());
+/// graphics::set_png_decoder(Some(Box::new(RustPngDecoder::new()))).unwrap();
 /// ```
 #[cfg(all(feature = "kitty-graphics", feature = "png"))]
 #[derive(Clone, Debug)]
 pub struct RustPngDecoder {
     buf: Vec<u8>,
+}
+#[cfg(all(feature = "kitty-graphics", feature = "png"))]
+impl RustPngDecoder {
+    /// Create a PNG decoder backed by the `png` crate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+}
+#[cfg(all(feature = "kitty-graphics", feature = "png"))]
+impl Default for RustPngDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 #[cfg(all(feature = "kitty-graphics", feature = "png"))]
 impl DecodePng for RustPngDecoder {

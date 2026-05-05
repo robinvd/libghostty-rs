@@ -7,6 +7,7 @@ use crate::{
     error::{Error, Result, from_optional_result, from_result},
     ffi::{self, TerminalData as Data, TerminalOption as Opt},
     key,
+    osc::ProgressReport,
     screen::{GridRef, Screen},
     style::{self, RgbColor},
 };
@@ -473,10 +474,32 @@ impl<'alloc: 'cb, 'cb> Terminal<'alloc, 'cb> {
 
     /// Set the maximum bytes the APC handler will buffer for all protocols.
     ///
-    /// This prevents malicious input from causing unbounded memory allocation.
-    /// A `None` value removes all overrides, reverting to the built-in defaults.
-    pub fn set_apc_max_bytes(&mut self, max: Option<usize>) -> Result<&mut Self> {
-        self.set_optional(ffi::TerminalOption::APC_MAX_BYTES, max.as_ref())?;
+    /// **Deprecated compatibility shim.** Upstream no longer exposes an
+    /// APC byte-limit override through the C API. This method now does
+    /// nothing and always succeeds. It is retained temporarily so that
+    /// downstream code can continue to compile. Remove calls to this
+    /// method once the migration period ends.
+    #[deprecated(
+        since = "0.1.1",
+        note = "Upstream no longer exposes this limit override. This shim does nothing."
+    )]
+    pub fn set_apc_max_bytes(&mut self, _max: Option<usize>) -> Result<&mut Self> {
+        Ok(self)
+    }
+
+    /// Set the maximum bytes the APC handler will buffer for Kitty graphics
+    /// protocol data.
+    ///
+    /// **Deprecated compatibility shim.** Upstream no longer exposes an
+    /// APC byte-limit override through the C API. This method now does
+    /// nothing and always succeeds. It is retained temporarily so that
+    /// downstream code can continue to compile. Remove calls to this
+    /// method once the migration period ends.
+    #[deprecated(
+        since = "0.1.1",
+        note = "Upstream no longer exposes this limit override. This shim does nothing."
+    )]
+    pub fn set_apc_max_bytes_kitty(&mut self, _max: Option<usize>) -> Result<&mut Self> {
         Ok(self)
     }
 }
@@ -1148,12 +1171,43 @@ handlers! {
             false
         }
     }
+
+    /// Call the given function when the terminal receives a desktop
+    /// notification request via OSC 9 or OSC 777.
+    ///
+    /// The title and body strings are only valid during the callback.
+    /// If either string is not valid UTF-8, the callback is not invoked.
+    pub fn on_desktop_notification(
+        &mut self,
+        tag = DESKTOP_NOTIFICATION,
+        from = GhosttyTerminalDesktopNotificationFn(title: ffi::String, body: ffi::String),
+        to = <'t>DesktopNotificationFn(&'t str, &'t str),
+    ) |term, func| {
+        let title = std::str::from_utf8(unsafe { std::slice::from_raw_parts(title.ptr, title.len) });
+        let body = std::str::from_utf8(unsafe { std::slice::from_raw_parts(body.ptr, body.len) });
+        let (Ok(title), Ok(body)) = (title, body) else {
+            return;
+        };
+        func(&term, title, body);
+    }
+
+    /// Call the given function when the terminal receives a ConEmu
+    /// progress report (OSC 9;4).
+    pub fn on_progress_report(
+        &mut self,
+        tag = PROGRESS_REPORT,
+        from = GhosttyTerminalProgressReportFn(report: ffi::ProgressReport),
+        to = ProgressReportFn(ProgressReport),
+    ) |term, func| {
+        let report = ProgressReport::from_raw(report).expect("invalid progress report");
+        func(&term, report);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::mem::ManuallyDrop;
     use std::rc::Rc;
 
@@ -1239,5 +1293,118 @@ mod tests {
         // Primary DA request (CSI c) should invoke on_device_attributes.
         terminal.vt_write(b"\x1b[c");
         assert_eq!(callback_count.get(), 1);
+    }
+
+    #[test]
+    fn desktop_notification_callback() {
+        let mut terminal = Terminal::new(Options {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 1000,
+        })
+        .expect("terminal should initialize");
+
+        let title = Rc::new(RefCell::new(String::new()));
+        let body = Rc::new(RefCell::new(String::new()));
+
+        {
+            let title = title.clone();
+            let body = body.clone();
+            terminal
+                .on_desktop_notification(move |_term, t, b| {
+                    *title.borrow_mut() = t.to_owned();
+                    *body.borrow_mut() = b.to_owned();
+                })
+                .expect("callback should register");
+        }
+
+        // OSC 9;hello world BEL
+        terminal.vt_write(b"\x1b]9;hello world\x07");
+        assert_eq!(title.borrow().as_str(), "");
+        assert_eq!(body.borrow().as_str(), "hello world");
+
+        // OSC 777;notify;title;body BEL
+        terminal.vt_write(b"\x1b]777;notify;title;body\x07");
+        assert_eq!(title.borrow().as_str(), "title");
+        assert_eq!(body.borrow().as_str(), "body");
+    }
+
+    #[test]
+    fn progress_report_callback_with_value() {
+        let mut terminal = Terminal::new(Options {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 1000,
+        })
+        .expect("terminal should initialize");
+
+        let report = Rc::new(Cell::new(None));
+
+        {
+            let report = report.clone();
+            terminal
+                .on_progress_report(move |_term, r| {
+                    report.set(Some(r));
+                })
+                .expect("callback should register");
+        }
+
+        // OSC 9;4;1;50 BEL  (set, 50%)
+        terminal.vt_write(b"\x1b]9;4;1;50\x07");
+        let r = report.get().expect("callback should have fired");
+        assert_eq!(r.state, crate::osc::ProgressReportState::Set);
+        assert_eq!(r.progress, Some(50));
+    }
+
+    #[test]
+    fn progress_report_callback_remove_no_value() {
+        let mut terminal = Terminal::new(Options {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 1000,
+        })
+        .expect("terminal should initialize");
+
+        let report = Rc::new(Cell::new(None));
+
+        {
+            let report = report.clone();
+            terminal
+                .on_progress_report(move |_term, r| {
+                    report.set(Some(r));
+                })
+                .expect("callback should register");
+        }
+
+        // OSC 9;4;0 BEL  (remove, no progress value)
+        terminal.vt_write(b"\x1b]9;4;0\x07");
+        let r = report.get().expect("callback should have fired");
+        assert_eq!(r.state, crate::osc::ProgressReportState::Remove);
+        assert_eq!(r.progress, None);
+    }
+
+    #[test]
+    fn desktop_notification_skipped_on_invalid_utf8() {
+        let mut terminal = Terminal::new(Options {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 1000,
+        })
+        .expect("terminal should initialize");
+
+        let fired = Rc::new(Cell::new(false));
+
+        {
+            let fired = fired.clone();
+            terminal
+                .on_desktop_notification(move |_term, _t, _b| {
+                    fired.set(true);
+                })
+                .expect("callback should register");
+        }
+
+        // OSC 9;\xff\xfe BEL — body is invalid UTF-8, callback must not fire.
+        terminal.vt_write(b"\x1b]9;\xff\xfe\x07");
+        assert!(!fired.get(), "callback should not fire for invalid UTF-8");
     }
 }
